@@ -2,12 +2,11 @@ pipeline {
     agent any
 
     environment {
-        REGISTRY = "${env.DOCKER_REGISTRY ?: 'docker.io/myorg'}"
-        IMAGE_TAG = "${env.BUILD_NUMBER}-${env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : 'dev'}"
-        BACKEND_IMAGE = "${env.REGISTRY}/ecommerce-backend:${env.IMAGE_TAG}"
+        REGISTRY       = "${env.DOCKER_REGISTRY ?: 'docker.io/youssifnader'}"
+        IMAGE_TAG      = "${env.BUILD_NUMBER}-${env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : 'dev'}"
+        BACKEND_IMAGE  = "${env.REGISTRY}/ecommerce-backend:${env.IMAGE_TAG}"
         FRONTEND_IMAGE = "${env.REGISTRY}/ecommerce-frontend:${env.IMAGE_TAG}"
-        DOCKER_CREDENTIALS_ID = 'docker-registry-credentials'
-        APP_HEALTH_URL = 'http://localhost/health'
+        K8S_NAMESPACE  = 'ecommerce-prod'
     }
 
     options {
@@ -17,96 +16,40 @@ pipeline {
     }
 
     stages {
-        stage('Checkout SCM') {
-            steps {
-                echo "===> Checking out codebase from repository..."
-                checkout scm
-            }
-        }
-
         stage('Install Dependencies') {
             parallel {
-                stage('Backend Dependencies') {
-                    steps {
-                        dir('backend') {
-                            echo "===> Installing Backend npm dependencies..."
-                            sh 'npm ci'
-                        }
-                    }
-                }
-                stage('Frontend Dependencies') {
-                    steps {
-                        dir('frontend') {
-                            echo "===> Installing Frontend npm dependencies..."
-                            sh 'npm ci'
-                        }
-                    }
-                }
+                stage('Backend')  { steps { dir('backend')  { sh 'npm ci' } } }
+                stage('Frontend') { steps { dir('frontend') { sh 'npm ci' } } }
             }
         }
 
-        stage('Code Quality & Automated Tests') {
+        stage('Code Quality & Tests') {
             parallel {
-                stage('Backend Unit & Integration Tests') {
-                    steps {
-                        dir('backend') {
-                            echo "===> Running Vitest backend suites..."
-                            sh 'npx prisma generate'
-                            sh 'npm test'
-                        }
-                    }
+                stage('Backend Tests') {
+                    steps { dir('backend') { sh 'npx prisma generate && npm test' } }
                 }
-                stage('Frontend TypeScript Check') {
-                    steps {
-                        dir('frontend') {
-                            echo "===> Validating Frontend TypeScript compilation..."
-                            sh 'npx tsc --noEmit'
-                        }
-                    }
-                }
-            }
-        }
-
-        stage('Compile & Build Artifacts') {
-            parallel {
-                stage('Build Backend') {
-                    steps {
-                        dir('backend') {
-                            echo "===> Compiling TypeScript to dist/..."
-                            sh 'npm run build'
-                        }
-                    }
-                }
-                stage('Build Frontend') {
-                    steps {
-                        dir('frontend') {
-                            echo "===> Compiling Vite production bundle..."
-                            sh 'npm run build'
-                        }
-                    }
+                stage('Frontend Type Check') {
+                    steps { dir('frontend') { sh 'npx tsc --noEmit' } }
                 }
             }
         }
 
         stage('Build Docker Images') {
             steps {
-                echo "===> Building multi-stage container images with tag: ${IMAGE_TAG}..."
                 sh """
-                    docker build -t ${BACKEND_IMAGE} -t ${REGISTRY}/ecommerce-backend:latest ./backend
+                    docker build -t ${BACKEND_IMAGE}  -t ${REGISTRY}/ecommerce-backend:latest  ./backend
                     docker build -t ${FRONTEND_IMAGE} -t ${REGISTRY}/ecommerce-frontend:latest ./frontend
                 """
             }
         }
 
-        stage('Push Docker Images to Registry') {
-            when {
-                expression { return env.BRANCH_NAME == 'main' || env.PUSH_IMAGES == 'true' }
-            }
+        stage('Push Images to Docker Hub') {
             steps {
-                echo "===> Authenticating and pushing images to ${REGISTRY}..."
-                withCredentials([usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+                withCredentials([usernamePassword(credentialsId: 'docker-registry-credentials',
+                                                  usernameVariable: 'DOCKER_USER',
+                                                  passwordVariable: 'DOCKER_PASS')]) {
+                    sh 'echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin'
                     sh """
-                        echo "\$DOCKER_PASS" | docker login -u "\$DOCKER_USER" --password-stdin ${REGISTRY}
                         docker push ${BACKEND_IMAGE}
                         docker push ${REGISTRY}/ecommerce-backend:latest
                         docker push ${FRONTEND_IMAGE}
@@ -116,42 +59,32 @@ pipeline {
             }
         }
 
-        stage('Deploy to Staging / Production') {
+        stage('Deploy to Kubernetes') {
             steps {
-                echo "===> Triggering zero-downtime rolling deployment..."
-                sh """
-                    # Export tag for docker-compose or kubernetes substitution
-                    export IMAGE_TAG=${IMAGE_TAG}
-                    docker compose up -d --remove-orphans
-                """
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                    dir('infrastructure/kubernetes') {
+                        sh """
+                            kustomize edit set image \
+                              docker.io/myorg/ecommerce-backend=${BACKEND_IMAGE} \
+                              docker.io/myorg/ecommerce-frontend=${FRONTEND_IMAGE}
+                        """
+                        script { env.DEPLOYED = 'true' }
+                        sh """
+                            kubectl apply -k .
+                            kubectl -n ${K8S_NAMESPACE} rollout status deployment/backend-deployment  --timeout=300s
+                            kubectl -n ${K8S_NAMESPACE} rollout status deployment/frontend-deployment --timeout=300s
+                        """
+                    }
+                }
             }
         }
 
         stage('Post-Deployment Health Probe') {
             steps {
-                echo "===> Performing automated health probe check on ${APP_HEALTH_URL}..."
-                timeout(time: 3, unit: 'MINUTES') {
-                    script {
-                        def healthy = false
-                        for (int i = 0; i < 12; i++) {
-                            def statusCode = sh(
-                                script: "curl -s -o /dev/null -w '%{http_code}' ${APP_HEALTH_URL} || true",
-                                returnStdout: true
-                            ).trim()
-
-                            if (statusCode == '200') {
-                                echo "✅ Cluster health verification passed with status HTTP 200."
-                                sh "echo ${IMAGE_TAG} > .last_stable_tag"
-                                healthy = true
-                                break
-                            } else {
-                                echo "⏳ Health probe returned HTTP ${statusCode}. Retrying in 10s (attempt ${i + 1}/12)..."
-                                sleep(10)
-                            }
-                        }
-                        if (!healthy) {
-                            error("❌ Health verification failed. Triggering automated rollback.")
-                        }
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                    retry(5) {
+                        sleep 5
+                        sh "kubectl -n ${K8S_NAMESPACE} exec deploy/backend-deployment -- curl -sf http://localhost:5000/health"
                     }
                 }
             }
@@ -159,21 +92,26 @@ pipeline {
     }
 
     post {
-        always {
-            echo "===> Cleaning up temporary workspace files..."
-            cleanWs notFailBuild: true
-        }
         success {
-            echo "🎉 Pipeline completed successfully! Automated E-Commerce Platform is live and healthy."
+            echo "🎉 Deployed ${IMAGE_TAG} to Kubernetes successfully."
         }
         failure {
-            echo "🚨 Pipeline encountered a failure. Executing automated rollback sequence..."
             script {
-                sh """
-                    echo "===> Restoring previous stable deployment..."
-                    sh ./scripts/rollback.sh || echo "Rollback script completed"
-                """
+                if (env.DEPLOYED == 'true') {
+                    echo "🚨 Deployment failed — rolling back Kubernetes deployments..."
+                    withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                        sh """
+                            kubectl -n ${K8S_NAMESPACE} rollout undo deployment/backend-deployment  || true
+                            kubectl -n ${K8S_NAMESPACE} rollout undo deployment/frontend-deployment || true
+                        """
+                    }
+                } else {
+                    echo "Failure happened before deployment — nothing to roll back."
+                }
             }
+        }
+        cleanup {
+            cleanWs notFailBuild: true
         }
     }
 }

@@ -13,3 +13,4 @@ resources:
   - 06-backend-hpa.yaml
   - 07-frontend-deployment.yaml
   - 08-ingress.yaml
+  - 09-backend-alias-service.yaml
