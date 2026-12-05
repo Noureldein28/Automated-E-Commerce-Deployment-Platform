@@ -6,6 +6,7 @@ import { config } from './config/index.js';
 import routes from './routes/index.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { prisma } from './config/prisma.js';
+import { metricsHandler, metricsMiddleware } from './middleware/metrics.js';
 
 const app: Application = express();
 
@@ -28,6 +29,12 @@ app.use(express.urlencoded({ extended: true }));
 if (process.env.NODE_ENV !== 'test') {
   app.use(morgan('combined'));
 }
+
+// Prometheus request metrics (count + latency per route)
+app.use(metricsMiddleware);
+
+// Prometheus scrape endpoint (internal only: not routed by Nginx or the Ingress)
+app.get('/metrics', metricsHandler);
 
 // Health check endpoints for Docker & Kubernetes Probes
 app.get('/health', async (_req: Request, res: Response) => {

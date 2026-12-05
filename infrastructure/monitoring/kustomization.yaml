@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Apply AFTER kube-prometheus-stack is installed (it provides the
+# ServiceMonitor / PrometheusRule CRDs and the "monitoring" namespace):
+#   kubectl apply -k infrastructure/monitoring
+
+resources:
+  - 01-backend-servicemonitor.yaml
+  - 02-backend-alert-rules.yaml
+  - 03-grafana-dashboard.yaml

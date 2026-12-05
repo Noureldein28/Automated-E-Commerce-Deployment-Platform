@@ -10,6 +10,16 @@ describe('Backend API Core & Health Checks', () => {
     expect(res.body).toHaveProperty('status');
   });
 
+  it('GET /metrics should expose Prometheus metrics', async () => {
+    await request(app).get('/api/unknown-endpoint-for-metrics');
+    const res = await request(app).get('/metrics');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toContain('text/plain');
+    expect(res.text).toContain('http_requests_total');
+    expect(res.text).toContain('http_request_duration_seconds');
+    expect(res.text).toContain('process_cpu_user_seconds_total');
+  });
+
   it('GET /unknown-route should return 404 JSON', async () => {
     const res = await request(app).get('/api/unknown-endpoint-xyz');
     expect(res.status).toBe(404);

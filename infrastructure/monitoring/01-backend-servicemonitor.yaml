@@ -1,0 +1,20 @@
+# Tells Prometheus to scrape GET /metrics on every backend pod
+# behind backend-service (port name "http" = 5000).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: backend-servicemonitor
+  namespace: ecommerce-prod
+  labels:
+    app: backend
+spec:
+  selector:
+    matchLabels:
+      app: backend   # only backend-service carries this label (the "backend" alias Service has none)
+  namespaceSelector:
+    matchNames:
+      - ecommerce-prod
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
